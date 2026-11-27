@@ -81,6 +81,7 @@ first playable place, camera still, last 2 minutes of 8, `scripts\auto-4080s.ps1
 | Series S, the three switches below | **64 ms (15.5 fps)** | 68 ms | 72 ms | 27.4 GB |
 | Series X, base (run played by hand, 5 s windows) | ~230 ms | | | 33.5 GB |
 | Series X, the three switches | **94 ms (10.7 fps)**, the card 61 ms | 97 ms | 100 ms | 33.3 GB |
+| Series X, the three switches, `VICTORY_OUTPUT=1920x1080` | **61 ms (16.4 fps)**, the card 6.8 ms | 70 ms | 78 ms | 31.3 GB |
 
 The three switches, off by default and on in `scripts\play-4080s.ps1` (not with `-Safe` or
 `-Baseline`):
@@ -108,9 +109,12 @@ What was learned (reports/NVIDIA-phase0.md, -phase2.md, -phase3.md):
   driver commits in the process (not RAM), ~4 GB the driver's memory for pipelines and ~3.5
   GB for command allocators (~0.9 MB each, never given back): `tests/allocator_memory.rs`.
 
-Known problems on this card: 7 compute pipelines the driver refuses (`0x80070057`) and
-~270 draws a frame dropped without a host pipeline; in Series X the card (61 ms) is now the
-wall; the world takes long to load on 32 GB (it pages then).
+Known problems on this card (reports/NVIDIA-phase1.md): 7 compute pipelines the driver
+refuses (`0x80070057`: console wave64 programs left with `WaveSize(64)`, which a card of
+32-lane waves does not run) and ~270 draws a frame dropped without a host pipeline; in
+Series X at its own output size the card takes 61 ms, at 1920x1080 6.8 ms (nine times as
+much for four times the pixels: a pass to be found); the world takes long to load on 32 GB
+(it pages then).
 
 ## How to run it
 
