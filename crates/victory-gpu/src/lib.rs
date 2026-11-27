@@ -32,6 +32,8 @@ pub mod console;
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod owners;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

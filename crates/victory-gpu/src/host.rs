@@ -9125,6 +9125,8 @@ impl Host {
         }
     }
 
+    // (diagnostics: the caller is the owner `VICTORY_MEMORY_OWNERS` names, `crate::owners`.)
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -9169,6 +9171,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+            crate::owners::note("an upload buffer", std::panic::Location::caller(), data.cast());
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10106,6 +10109,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -10154,6 +10158,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+            crate::owners::note("a shared buffer", std::panic::Location::caller(), data.cast());
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10190,6 +10195,7 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
@@ -10238,6 +10244,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok() {
+            crate::owners::note("a buffer in card memory the CPU maps", std::panic::Location::caller(), data.cast());
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {

@@ -801,6 +801,20 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    // The same allocations by who made them (`VICTORY_MEMORY_OWNERS=1`, crate::owners).
+    if crate::owners::on() {
+        let found: Vec<crate::owners::Found> = by_allocation
+            .iter()
+            .map(|(&base, &(k, committed))| crate::owners::Found {
+                base,
+                committed,
+                combined: k == 5,
+                whole: whole.get(&base).copied().unwrap_or(0),
+            })
+            .collect();
+        let lines = crate::owners::groups(&found, &crate::owners::snapshot(), 25);
+        tracing::info!("memory map, the same by who made them (VICTORY_MEMORY_OWNERS), the biggest {}: {}", lines.len(), lines.join("; "));
+    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
