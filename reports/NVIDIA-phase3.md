@@ -49,5 +49,5 @@ card (~22 ms). Frames are 56-72 ms (not held to the 33.3 ms ticks).
 
 - `shadow::exact` still walks its whole map (~4,000 copies) at every asking once it holds
   256 (2,550 askings a frame), under its lock; cheap now that nothing waits on it.
-- The phase 3 plan as written (threads for 8 cores / 16 threads, affinity, `VICTORY_PORT_*`
+- The phase 3 plan as written (threads for 8 cores / 16 threads, affinity, the renderer patches
   one by one) is still to do, now from 64 ms instead of 300.

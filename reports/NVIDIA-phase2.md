@@ -57,7 +57,7 @@ What the frame waits for is in reports/NVIDIA-phase3.md.
 
 Tried and not kept: `VICTORY_LIST_POOL=0` (-2.2 GB, +10 ms of CPU, lists made all the
 time), `VICTORY_CARD_BUFFERS_MIN_KB=64` (nothing saved, p99 worse), all five
-`VICTORY_PORT_*` together (-0.5 GB, the mean frame the same: 200 ms).
+renderer patches together (`VICTORY_PORT_CONSTANTS`, `_DESCRIPTORS`, `_CBV`, `_GUARD`, `_JOURNAL`) (-0.5 GB, the mean frame the same: 200 ms).
 
 ## What is left (not done)
 
