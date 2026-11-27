@@ -69,6 +69,49 @@ What is known to be wrong:
   (`victory warm` makes them ahead).
 - Recording a frame in the world makes the title's own watchdog end it.
 
+## RTX 4080 SUPER / 32 GB (branch `nvidia-4080s`)
+
+Measured on one more PC: Ryzen 7 9800X3D (8 cores, 16 threads), 32 GB DDR5, NVIDIA GeForce
+RTX 4080 SUPER 16 GB, Windows 11, the driver of 2026-11-27, ray tracing off. The prologue's
+first playable place, camera still, last 2 minutes of 8, `scripts\auto-4080s.ps1`:
+
+| | Mean frame | p95 | p99 | Private memory |
+|---|---|---|---|---|
+| Series S, base `cd8dfc0` | 199 ms (5 fps) | 347 ms | 358 ms | 28.6 GB |
+| Series S, the three switches below | **64 ms (15.5 fps)** | 68 ms | 72 ms | 27.4 GB |
+| Series X, base (run played by hand, 5 s windows) | ~230 ms | | | 33.5 GB |
+| Series X, the three switches | **94 ms (10.7 fps)**, the card 61 ms | 97 ms | 100 ms | 33.3 GB |
+
+The three switches, off by default and on in `scripts\play-4080s.ps1` (not with `-Safe` or
+`-Baseline`):
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_EXACT_APART=1` | Buffer views' own copies (~380 new a frame) are made outside the lock of all of them; eight threads waited ~1,100 ms a frame for it on this card |
+| `VICTORY_EXACT_REUSE=1` | And on the buffers of let-go ones instead of new ones (making one, making it resident and waiting until it is mapped was the cost) |
+| `VICTORY_PRELUDE_SHARED=1` | A host list's prelude is recorded on the list's own allocator: 1,600 allocators fewer, -1.35 GB |
+
+```powershell
+scripts\play-4080s.ps1                 # Series X, the switches above, the GeForce chosen by name
+scripts\play-4080s.ps1 -Console series-s
+scripts\play-4080s.ps1 -Safe           # without the newer ways, as play.ps1 -Safe
+scripts\measure-4080s.ps1 -Skip 360 -Seconds 120   # median, p95, p99, memory of logs\latest.txt
+```
+
+What was learned (reports/NVIDIA-phase0.md, -phase2.md, -phase3.md):
+
+- The adapter is chosen by name (`VICTORY_D3D12_ADAPTER=NVIDIA`), never the Ryzen's own
+  Radeon; every vendor check of the layer asks the device it made.
+- The 5 fps were not the 32 GB: the playable place reads ~50 pages a second from disk. They
+  were one lock (`shadow::exact`), found with `VICTORY_TIMELINE`.
+- Of the 28 GB private, ~8 GB are the texture pool's blocks in the card's memory, which the
+  driver commits in the process (not RAM), ~4 GB the driver's memory for pipelines and ~3.5
+  GB for command allocators (~0.9 MB each, never given back): `tests/allocator_memory.rs`.
+
+Known problems on this card: 7 compute pipelines the driver refuses (`0x80070057`) and
+~270 draws a frame dropped without a host pipeline; in Series X the card (61 ms) is now the
+wall; the world takes long to load on 32 GB (it pages then).
+
 ## How to run it
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
