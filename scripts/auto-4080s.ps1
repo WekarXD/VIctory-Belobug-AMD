@@ -9,6 +9,7 @@
 # -Measure   the seconds at the end that are measured (default 120)
 # -ShotEvery seconds between pictures of the screen (0: none); they go to <logs>\shots\<label>\
 # The snapshot of saves and storage is put back first (-Restore), as for the runs played by hand.
+# -Safe and -Baseline: as play-4080s.ps1 (-Baseline: without the ways measured on this PC, the baseline).
 param(
     [Parameter(Mandatory)][string]$Label,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-s',
@@ -17,6 +18,7 @@ param(
     [int]$Measure = 120,
     [int]$ShotEvery = 20,
     [switch]$Safe,
+    [switch]$Baseline,
     [hashtable]$More = @{}
 )
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,7 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # The hashtable as PowerShell source for the child window.
 $literal = '@{' + (($settings.GetEnumerator() | ForEach-Object { "$($_.Name)='$($_.Value -replace "'", "''")'" }) -join '; ') + '}'
 $play = Join-Path $PSScriptRoot 'play-4080s.ps1'
-$command = "& '$play' -Restore -Console $Console -Label '$Label' $(if ($Safe) { '-Safe' }) -More $literal"
+$command = "& '$play' -Restore -Console $Console -Label '$Label' $(if ($Safe) { '-Safe' }) $(if ($Baseline) { '-Baseline' }) -More $literal"
 $child = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $command -PassThru
 
 $toml = Get-Content (Join-Path $PSScriptRoot '..\victory.toml') | Where-Object { $_ -match "^\s*data_dir\s*=\s*['""](.+)['""]" } | Select-Object -First 1
@@ -90,6 +92,8 @@ if ($rows.Count) {
 }
 if ($child.HasExited) {
     Write-Host "The run ended by itself after $ran s."
+    # (A start that failed leaves latest.txt as the run before left it: nothing of it is measured.)
+    if ($ran -lt 60) { Write-Host 'Nothing measured: the title did not run.'; exit 1 }
 } else {
     Get-Process victory -ErrorAction SilentlyContinue | Stop-Process -Force
     $child.WaitForExit(60000) | Out-Null

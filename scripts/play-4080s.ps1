@@ -16,12 +16,18 @@
 #                                 and "host wave lanes" lines then name the card, its vendor ID, VRAM and waves
 #   VICTORY_FRAME_TIMES=<file>    every frame's time, for medians and p95/p99 (crates/victory-gpu/src/frame.rs)
 #   VICTORY_TIMER_LOG=1           the frame pacing line every 5 s
-# Nothing of the 4080 SUPER's own is turned on yet: this is the baseline (reports/NVIDIA-phase0.md).
+# and, without -Safe, the ways measured on this PC (reports/NVIDIA-phase2.md, NVIDIA-phase3.md; Series S,
+# the prologue's first playable place: 199 ms a frame -> 64 ms, private memory 28.6 -> 27.4 GB):
+#   VICTORY_PRELUDE_SHARED=1      a host list's prelude on the list's own allocator (-1.35 GB)
+#   VICTORY_EXACT_APART=1         buffer views' own copies made outside their lock
+#   VICTORY_EXACT_REUSE=1         and on the buffers of let-go ones
+# -Baseline leaves those three out too, for the baseline (reports/NVIDIA-phase0.md).
 # Run it from a normal window, not as administrator.
 param(
     [string]$Exe,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [switch]$Safe,
+    [switch]$Baseline,
     [string]$Label,
     [switch]$Snapshot,
     [switch]$Restore,
@@ -91,6 +97,9 @@ $log = Join-Path $logs "$stamp-$Label.txt"
 $frames = Join-Path $logs "$stamp-$Label-frames.csv"
 
 $settings = @{ VICTORY_D3D12_ADAPTER = 'NVIDIA'; VICTORY_FRAME_TIMES = $frames; VICTORY_TIMER_LOG = '1' }
+if (-not $Safe -and -not $Baseline) {
+    $settings.VICTORY_PRELUDE_SHARED = '1'; $settings.VICTORY_EXACT_APART = '1'; $settings.VICTORY_EXACT_REUSE = '1'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $play = @{ Exe = $Exe; Console = $Console; Build = $Build; More = $settings }
 if ($Safe) { $play.Safe = $true }
