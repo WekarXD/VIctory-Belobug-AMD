@@ -25,7 +25,9 @@ if (-not $Log) {
     $Log = Join-Path (Join-Path (Split-Path $dataDir -Parent) 'logs') 'latest.txt'
 }
 if (-not (Test-Path $Log)) { Write-Host "No $Log."; exit 1 }
-$text = Get-Content $Log -Encoding UTF8
+# (The log's colours, ANSI escapes, go: the patterns below read plain text.)
+$ansi = "$([char]27)\[[0-9;]*m"   # (Windows PowerShell 5.1 has no `e)
+$text = Get-Content $Log -Encoding UTF8 | ForEach-Object { $_ -replace $ansi, '' }
 if (-not $Frames) {
     $named = $text | Where-Object { $_ -match 'VICTORY_FRAME_TIMES=(\S+-frames\.csv)' } | Select-Object -First 1
     if ($named -match 'VICTORY_FRAME_TIMES=(\S+-frames\.csv)') { $Frames = $Matches[1] }
@@ -82,10 +84,22 @@ if ($own.Count) {
     "VRAM:    largest use $('{0:N0}' -f ($own | Measure-Object -Maximum).Maximum) MB of the card's own (budget at least $('{0:N0}' -f ($budget | Measure-Object -Minimum).Minimum) MB), $('{0:N0}' -f ($shared | Measure-Object -Maximum).Maximum) MB of shared"
 } else { 'VRAM:    no video memory line' }
 
+# The layer's own frame line: "<fps> fps, <ms> ms/frame (<prep> preparing: ...; <gpu> on the GPU; ...), ...
+# dropped <n> without a host pipeline (<m> being made)": medians over the lines in the log.
+$frameLines = @($text | Where-Object { $_ -match 'ms/frame \(' })
+if ($frameLines.Count) {
+    $median = { param($v) $s = [double[]]@($v | Sort-Object); if ($s.Count) { Get-Percentile $s 50 } else { [double]::NaN } }
+    $prep = & $median (Get-Numbers $frameLines '\(([\d.]+) preparing')
+    $gpu = & $median (Get-Numbers $frameLines '; ([\d.]+) on the GPU')
+    $dropped = & $median (Get-Numbers $frameLines 'dropped (\d+) without a host pipeline')
+    $making = & $median (Get-Numbers $frameLines '\((\d+) being made\)')
+    "frame line ($($frameLines.Count) lines, medians): preparing $('{0:N1}' -f $prep) ms, on the GPU $('{0:N1}' -f $gpu) ms; draws dropped without a host pipeline $dropped a frame ($making being made)"
+}
 $counts = [ordered]@{
     'device removed' = 'device removed|DEVICE_REMOVED|0x887A0005'
     'DRED' = 'DRED'
-    'pipelines being made / refused / left out' = 'being made|refused|left out'
+    'host pipelines refused' = 'host pipeline refused'
+    'pipeline methods not implemented' = 'pipeline creation method that is not implemented'
     'panics' = 'panicked'
     'WARN lines' = '\bWARN\b'
     'ERROR lines' = '\bERROR\b'
