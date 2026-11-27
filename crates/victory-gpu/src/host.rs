@@ -1337,6 +1337,10 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The same on this list's own allocator ([`prelude_shared`]), and the
+    /// preludes recorded on it since the list's last reset.
+    shared_prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    shared_preludes: AtomicU32,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1388,6 +1392,25 @@ fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
 }
+
+/// Whether a host list's prelude is recorded on the list's own allocator
+/// (`VICTORY_PRELUDE_SHARED=1`; off by default: a prelude has an allocator of
+/// its own, as before). A prelude is recorded at submission, when the list is
+/// closed, so the two lists may share an allocator; the allocator is reset
+/// with the list, once every submission of it has run. On an RTX 4080 SUPER
+/// an allocator costs some 0.9 MB of the PC's memory however little it
+/// holds, and its reset gives nothing back (tests/allocator_memory.rs):
+/// 1,600 preludes were some 1.4 GB. A prelude on the shared allocator is not
+/// reset before it is recorded again, so its commands pile up until the
+/// list's reset: after [`SHARED_PRELUDES`] submissions of a list without a
+/// reset, its prelude goes back to an allocator of its own.
+fn prelude_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRELUDE_SHARED"))
+}
+
+/// The most preludes recorded on a list's own allocator between its resets.
+const SHARED_PRELUDES: u32 = 4;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -4300,6 +4323,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                shared_prelude: OnceLock::new(),
+                shared_preludes: AtomicU32::new(0),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -6612,6 +6637,8 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
+        // (The preludes recorded on the allocator go with it.)
+        self.shared_preludes.store(0, Ordering::Relaxed);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7004,6 +7031,50 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
+        // SAFETY (the closure's callers): the list is reset onto an allocator
+        // no list records with; the textures are live.
+        let record = |list: &ID3D12GraphicsCommandList, allocator: &ID3D12CommandAllocator| unsafe {
+            list.Reset(allocator, None)?;
+            if !aliasing.is_empty() {
+                list.ResourceBarrier(&aliasing);
+            }
+            if !to_copy.is_empty() {
+                list.ResourceBarrier(&to_copy);
+            }
+            for (depth, twin, colour) in &syncs {
+                record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for (upload, _) in uploads {
+                upload.record(self, list);
+            }
+            if !barriers.is_empty() {
+                list.ResourceBarrier(&barriers);
+            }
+            list.Close()
+        };
+        // On the list's own allocator ([`prelude_shared`]): the list is closed
+        // (it is being submitted), so nothing records with the allocator; it
+        // is not reset here, as the list's commands are on it too.
+        if prelude_shared() && self.shared_preludes.fetch_add(1, Ordering::Relaxed) < SHARED_PRELUDES {
+            let shared = self.shared_prelude.get_or_init(|| {
+                // SAFETY: plain creation on the closed list's allocator, closed at once.
+                let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+                    host().ok_or_else(windows::core::Error::empty).and_then(|h| {
+                        let list: ID3D12GraphicsCommandList =
+                            h.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &self.allocator, None)?;
+                        list.Close()?;
+                        Ok(list)
+                    })
+                };
+                made.inspect_err(|e| tracing::warn!(error = %e, "no host list for a prelude on its list's allocator")).ok()
+            });
+            if let Some(list) = shared {
+                if let Err(e) = record(list, &self.allocator) {
+                    fail(format_args!("a host state prelude did not record ({e})"));
+                }
+                return list.cast().ok();
+            }
+        }
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
@@ -7012,28 +7083,8 @@ impl HostList {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(self, list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
-        };
+        // for), so its own allocator may be reset.
+        let recorded = unsafe { allocator.Reset() }.and_then(|()| record(list, allocator));
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
