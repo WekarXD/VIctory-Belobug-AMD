@@ -251,8 +251,55 @@ mod pace {
         *ON.get_or_init(|| std::env::var("VICTORY_TIMER_LOG").is_ok_and(|v| v.trim() == "1"))
     }
 
+    type Times = Mutex<std::io::BufWriter<std::fs::File>>;
+
+    /// `VICTORY_FRAME_TIMES=<file>`: every time between frame beginnings as
+    /// well, one `frame,ms` line each, appended to `<file>` (outside the
+    /// repository, or nothing is written; flushed every 5 s), for the
+    /// median, p95 and p99 of a whole run (`scripts\measure-4080s.ps1`).
+    /// Unset: nothing written. Frames are paced the same either way.
+    fn times() -> Option<&'static Times> {
+        static FILE: std::sync::OnceLock<Option<Times>> = std::sync::OnceLock::new();
+        FILE.get_or_init(|| {
+            let path = std::path::PathBuf::from(std::env::var_os("VICTORY_FRAME_TIMES").filter(|v| !v.is_empty())?);
+            if let Err(error) = victory_core::ensure_outside_repo(&path) {
+                tracing::warn!(%error, "VICTORY_FRAME_TIMES: not written");
+                return None;
+            }
+            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(file) => {
+                    tracing::info!(path = %path.display(), "frame times are written (VICTORY_FRAME_TIMES)");
+                    Some(Mutex::new(std::io::BufWriter::new(file)))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %path.display(), "VICTORY_FRAME_TIMES: cannot open");
+                    None
+                }
+            }
+        })
+        .as_ref()
+    }
+
+    /// One line of [`times`]' file.
+    pub(super) fn record(out: &mut impl std::io::Write, frame: u64, ms: f64) -> std::io::Result<()> {
+        writeln!(out, "{frame},{ms:.3}")
+    }
+
+    /// Writes to [`times`]' file; the first failure is said, later ones not
+    /// (the run goes on without the rest of its times).
+    fn write_times(times: &Times, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) {
+        static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut out = times.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = write(&mut out)
+            && !FAILED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(%error, "VICTORY_FRAME_TIMES: a write failed; times from here on may be missing");
+        }
+    }
+
     pub(super) fn begun() {
-        if !on() {
+        let times = times();
+        if !on() && times.is_none() {
             return;
         }
         let now = Instant::now();
@@ -278,16 +325,25 @@ mod pace {
             }
             s.last_ms = ms;
             s.n += 1;
+            if let Some(times) = times {
+                let frame = super::FRAME.load(std::sync::atomic::Ordering::Relaxed);
+                write_times(times, |out| record(out, frame, ms));
+            }
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
-            tracing::info!(
-                frames = s.n,
-                mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
-                max_ms = format_args!("{:.1}", s.max_ms),
-                bands = ?s.bands,
-                alternations = s.alternations,
-                "frame pacing: times between frame beginnings (bands <12, <20, <28, <38, <55, <70, more ms)"
-            );
+            if let Some(times) = times {
+                write_times(times, std::io::Write::flush);
+            }
+            if on() {
+                tracing::info!(
+                    frames = s.n,
+                    mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
+                    max_ms = format_args!("{:.1}", s.max_ms),
+                    bands = ?s.bands,
+                    alternations = s.alternations,
+                    "frame pacing: times between frame beginnings (bands <12, <20, <28, <38, <55, <70, more ms)"
+                );
+            }
             s.since = now;
             s.bands = [0; 7];
             s.sum_ms = 0.0;
@@ -316,6 +372,14 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_times_are_one_frame_and_ms_a_line() {
+        let mut out = Vec::new();
+        pace::record(&mut out, 7, 33.3334).unwrap();
+        pace::record(&mut out, 8, 16.0).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "7,33.333\n8,16.000\n");
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {
