@@ -5687,15 +5687,53 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
-    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    if exact_apart() {
+        drop(guard);
+        let shadow = exact_made(address, len)?;
+        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, map) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        // Another thread may have made the same copy meanwhile: the first
+        // one kept is everyone's, and this one goes.
+        let (kept, used) = map.entry((address, len)).or_insert_with(|| {
+            EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
+            OWN_MADE.fetch_add(1, Ordering::Relaxed);
+            (shadow, now)
+        });
+        *used = now;
+        kept.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some(kept.clone());
+    }
+    let shadow = exact_made(address, len)?;
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// A new copy for [`exact`].
+fn exact_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some(Arc::new(Shadow::new(buffer, data, gpu, address, len)))
+}
+
+/// Whether [`exact`] makes a new copy's buffer without holding the lock of
+/// all of them (`VICTORY_EXACT_APART=1`; off by default: made under it, as
+/// before). The title's ring positions change every frame, so some 380 new
+/// copies a frame are made; on an RTX 4080 SUPER the eight threads that
+/// translate list calls waited some 1,100 ms a frame for that lock, while
+/// each copy's buffer was made, made resident and waited for until mapped
+/// under it (timeline of run auto-timeline, 2026-11-27: `shadow::exact <
+/// descriptor::host::view_home`, 1,380 waits a frame). Made apart, they are
+/// made side by side; when two threads make the same copy at once, the
+/// first one kept is used and the other goes.
+fn exact_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_APART"))
 }
 
 /// Copies of single views' bytes made since the start.
