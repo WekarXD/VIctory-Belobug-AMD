@@ -5641,8 +5641,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
 
-/// Since the last frame line: askings for such copies, and copies made.
-static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: askings for such copies, copies made, and of
+/// those the ones on a kept buffer ([`exact_reuse`]).
+static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -5684,7 +5685,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
+            let keep =
+                Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now;
+            if !keep && exact_reuse() {
+                spare_exact(shadow);
+            }
+            keep
         });
     }
     if exact_apart() {
@@ -5712,8 +5718,72 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// A buffer of a copy [`exact`] let go, kept for a new copy of its size
+/// ([`exact_reuse`]): its bytes, the buffer, where the CPU maps it, its card
+/// address, and when it was let go (`host::now_ms`).
+struct SpareExact(u64, ID3D12Resource, usize, u64, u64);
+
+// SAFETY: D3D12 objects are free-threaded; the mapping is touched only by
+// whoever takes the buffer out again.
+unsafe impl Send for SpareExact {}
+
+/// [`SpareExact`]s, oldest first, and their bytes.
+static EXACT_SPARE: Mutex<(std::collections::VecDeque<SpareExact>, u64)> =
+    Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// The most bytes of buffers kept for new copies.
+const EXACT_SPARE_MOST: u64 = 256 << 20;
+
+/// Milliseconds a let-go buffer rests before a new copy takes it (as the
+/// texture pool's pieces do: nothing the card was given before still runs).
+const EXACT_SPARE_REST: u64 = 2500;
+
+/// Keeps the buffer of `shadow`, which the map lets go now: no list holds the
+/// copy and no slot shows its buffer.
+fn spare_exact(shadow: &Shadow) {
+    let bytes = shadow.len.next_multiple_of(256);
+    let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.1 + bytes > EXACT_SPARE_MOST {
+        return;
+    }
+    spare.1 += bytes;
+    spare.0.push_back(SpareExact(bytes, shadow.buffer.clone(), shadow.data as usize, shadow.gpu, crate::host::now_ms()));
+}
+
+/// A kept buffer of `bytes` that has rested, zeroed as a new one is.
+fn spare_exact_taken(bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    let now = crate::host::now_ms();
+    let mut spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = spare.0.iter().position(|s| s.0 == bytes && s.4 + EXACT_SPARE_REST <= now)?;
+    let SpareExact(_, buffer, data, gpu, _) = spare.0.remove(at)?;
+    spare.1 -= bytes;
+    drop(spare);
+    // SAFETY: the buffer's own mapping, `bytes` long; nobody else holds it.
+    unsafe { std::ptr::write_bytes(data as *mut u8, 0, bytes as usize) };
+    Some((buffer, data as *mut u8, gpu))
+}
+
+/// Whether the buffers of copies [`exact`] lets go are kept for new copies
+/// of the same size (`VICTORY_EXACT_REUSE=1`; off by default: each new copy
+/// has a buffer made for it, as before). Some 380 copies a frame are new (the
+/// title's ring positions change), and making a buffer, making it resident
+/// and waiting until it is mapped is the costliest part of a list call on an
+/// RTX 4080 SUPER (`VICTORY_EXACT_APART`). A kept buffer is taken after it
+/// rested [`EXACT_SPARE_REST`] ms, zeroed; at most [`EXACT_SPARE_MOST`] bytes
+/// are kept.
+fn exact_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXACT_REUSE"))
+}
+
 /// A new copy for [`exact`].
 fn exact_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if exact_reuse()
+        && let Some((buffer, data, gpu)) = spare_exact_taken(len.next_multiple_of(256))
+    {
+        EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
+        return Some(Arc::new(Shadow::new(buffer, data, gpu, address, len)));
+    }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
@@ -5743,16 +5813,20 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));
     if asked == 0 {
         return;
     }
     let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let spare = EXACT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).1;
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
-         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept",
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} on a kept buffer, VICTORY_EXACT_REUSE), \
+         {kept} kept, {} MB of buffers kept for new ones",
         asked as f64 / frames,
-        made as f64 / frames
+        made as f64 / frames,
+        reused as f64 / frames,
+        spare >> 20
     );
 }
 
