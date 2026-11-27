@@ -105,6 +105,9 @@ What was learned (reports/NVIDIA-phase0.md, -phase2.md, -phase3.md):
   Radeon; every vendor check of the layer asks the device it made.
 - The 5 fps were not the 32 GB: the playable place reads ~50 pages a second from disk. They
   were one lock (`shadow::exact`), found with `VICTORY_TIMELINE`.
+- At 64 ms the title's threads wait ~23 times a frame for the card (`mwaitx` on a fence's
+  value), each wait a submission's preparing, its run on the card and its landing one after
+  another (reports/NVIDIA-phase3.md); 30 fps needs all three shorter.
 - Of the 28 GB private, ~8 GB are the texture pool's blocks in the card's memory, which the
   driver commits in the process (not RAM), ~4 GB the driver's memory for pipelines and ~3.5
   GB for command allocators (~0.9 MB each, never given back): `tests/allocator_memory.rs`.
