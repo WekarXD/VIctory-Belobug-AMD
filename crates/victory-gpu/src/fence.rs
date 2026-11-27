@@ -153,8 +153,13 @@ pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
 extern "system" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
-/// Where the value lives (GPU addresses are CPU addresses).
+/// Where the value lives (GPU addresses are CPU addresses). The title waits
+/// for a fence by watching that address (`monitorx`/`mwaitx`), which nothing
+/// of ours sees; the timeline notes the asking, with the value then, so the
+/// fence a thread waits for can be told from the sets.
 extern "system" fn gpu_address(this: This) -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("where a fence lives is asked", this as usize, fence(this).value.load(Ordering::Acquire));
     (&raw const fence(this).value) as u64
 }
 
